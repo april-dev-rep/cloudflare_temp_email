@@ -52,6 +52,12 @@ router.beforeEach((to, from, next) => {
     }
     // check if query parameter has jwt, set it to store
     if (to.query.jwt) {
+        // 旧版首页查件链接先换取只读凭证，不写入浏览器共享的邮箱登录状态。
+        if (typeof to.query.jwt === 'string' && /^\/(?:zh\/?|en\/?)?$/.test(to.path)) {
+            const fragment = new URLSearchParams({ legacy: to.query.jwt });
+            window.location.replace('/inbox/#' + fragment);
+            return next(false);
+        }
         jwt.value = to.query.jwt;
     }
     next()

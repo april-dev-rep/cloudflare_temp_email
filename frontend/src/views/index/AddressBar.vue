@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { User, ExchangeAlt } from '@vicons/fa'
@@ -11,6 +11,7 @@ import TelegramAddress from './TelegramAddress.vue'
 import LocalAddress from './LocalAddress.vue'
 import AddressManagement from '../user/AddressManagement.vue'
 import { getRouterPathWithLang } from '../../utils'
+import { inboxUrl } from '../../utils/inbox-link'
 import AddressSelect from '../../components/AddressSelect.vue'
 
 const router = useRouter()
@@ -26,7 +27,7 @@ const { locale, t } = useI18n({
             ok: 'OK',
             fetchAddressError: 'Mail address credential is invalid or account not exist, it may be network connection issue, please try again later.',
             addressCredential: 'Mail Address Credential',
-            linkWithAddressCredential: 'Open to auto login email link',
+            linkWithAddressCredential: 'Read-only inbox link',
             addressCredentialTip: 'Please copy the Mail Address Credential and you can use it to login to your email account.',
             addressPassword: 'Address Password',
             userLogin: 'User Login',
@@ -36,7 +37,7 @@ const { locale, t } = useI18n({
             ok: '确定',
             fetchAddressError: '邮箱地址凭证无效或邮箱地址不存在，也可能是网络连接异常，请稍后再尝试。',
             addressCredential: '邮箱地址凭证',
-            linkWithAddressCredential: '打开即可自动登录邮箱的链接',
+            linkWithAddressCredential: '只读查件链接',
             addressCredentialTip: '请复制邮箱地址凭证，你可以使用它登录你的邮箱。',
             addressPassword: '地址密码',
             userLogin: '用户登录',
@@ -47,9 +48,22 @@ const { locale, t } = useI18n({
 
 const showAddressManage = ref(false)
 
-const getUrlWithJwt = () => {
-    return `${window.location.origin}/?jwt=${jwt.value}`
-}
+const readUrl = ref('');
+const linkError = ref('');
+// 打开凭证面板时为当前地址签发查件链接；切换地址立即清除上一地址的结果。
+watch([showAddressCredential, jwt], async ([visible, token], previous, onCleanup) => {
+    let current = true;
+    onCleanup(() => { current = false; });
+    readUrl.value = '';
+    linkError.value = '';
+    if (!visible || !token) return;
+    try {
+        const result = await api.fetch('/api/inbox_link', { method: 'POST' });
+        if (current) readUrl.value = inboxUrl(result.read_token);
+    } catch (cause) {
+        if (current) linkError.value = cause.message;
+    }
+}, { immediate: true });
 
 const onUserLogin = async () => {
     await router.push(getRouterPathWithLang("/user", locale.value))
@@ -116,7 +130,8 @@ onMounted(async () => {
                 <n-collapse>
                     <n-collapse-item :title='t("linkWithAddressCredential")'>
                         <n-card embedded>
-                            <b>{{ getUrlWithJwt() }}</b>
+                            <a v-if="readUrl" :href="readUrl" target="_blank" rel="noopener noreferrer">{{ readUrl }}</a>
+                            <span v-else role="status">{{ linkError || '…' }}</span>
                         </n-card>
                     </n-collapse-item>
                 </n-collapse>

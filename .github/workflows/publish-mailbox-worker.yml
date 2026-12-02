@@ -1,0 +1,49 @@
+name: Publish mailbox Worker
+on:
+  workflow_dispatch:
+    inputs:
+      expected_version:
+        description: 当前生产版本 ID（至少前八位）
+        required: true
+        type: string
+      publish:
+        description: 发布已构建的 Worker
+        type: boolean
+        default: false
+      rotate_admin:
+        description: 本次发布同时替换管理员密码
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: temp-mail-production-release
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v5
+        with:
+          version: 10.10.0
+      - name: 从锁定依赖构建生产包
+        working-directory: worker
+        run: |
+          cp wrangler.toml.template wrangler.toml
+          pnpm install --frozen-lockfile
+          pnpm run build
+      - name: 核对生产版本并按本次选择发布
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+          PUBLISH: ${{ inputs.publish }}
+          ROTATE_ADMIN: ${{ inputs.rotate_admin }}
+        run: |
+          git fetch origin main --quiet
+          test "$GITHUB_SHA" = "$(git rev-parse origin/main)"
+          node scripts/publish-mailbox-worker.mjs

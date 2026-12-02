@@ -1,9 +1,11 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n'
 
 import { useGlobalState } from '../../store'
 import { api } from '../../api'
+import { inboxUrl } from '../../utils/inbox-link'
+import BatchCreate from './BatchCreate.vue'
 
 const {
     loading, openSettings,
@@ -21,7 +23,7 @@ const { t } = useI18n({
             addressCredential: 'Mail Address Credential',
             addressCredentialTip: 'Please copy the Mail Address Credential and you can use it to login to your email account.',
             addressPassword: 'Address Password',
-            linkWithAddressCredential: 'Open to auto login email link',
+            linkWithAddressCredential: 'Read-only inbox link',
             enableRandomSubdomain: 'Use Random Subdomain',
             randomSubdomainTip: 'When enabled, the created address will use a random subdomain. Subdomain addresses are recommended for receiving only.',
         },
@@ -34,7 +36,7 @@ const { t } = useI18n({
             addressCredential: '邮箱地址凭证',
             addressCredentialTip: '请复制邮箱地址凭证，你可以使用它登录你的邮箱。',
             addressPassword: '地址密码',
-            linkWithAddressCredential: '打开即可自动登录邮箱的链接',
+            linkWithAddressCredential: '只读查件链接',
             enableRandomSubdomain: '启用随机子域名',
             randomSubdomainTip: '启用后，创建出来的地址会自动挂在随机子域名下。子域名地址更建议仅用于收件。',
         }
@@ -49,6 +51,7 @@ const showReultModal = ref(false)
 const result = ref("")
 const addressPassword = ref("")
 const createdAddress = ref("")
+const readUrl = ref("")
 
 const canUseRandomSubdomain = computed(() => {
     if (!emailDomain.value) {
@@ -79,6 +82,7 @@ const newEmail = async () => {
             })
         })
         result.value = res["jwt"];
+        readUrl.value = inboxUrl(res.read_token);
         addressPassword.value = res["password"] || '';
         createdAddress.value = res["address"] || '';
         message.success(t('successTip'))
@@ -88,16 +92,12 @@ const newEmail = async () => {
     }
 }
 
-const getUrlWithJwt = () => {
-    return `${window.location.origin}/?jwt=${result.value}`
-}
-
-onMounted(async () => {
-    if (openSettings.prefix) {
-        enablePrefix.value = true
+// 后台首次加载和切换域名配置后，都使用当前有效的选项。
+watch(() => openSettings.value.domains, domains => {
+    if (!domains.some(option => option.value === emailDomain.value)) {
+        emailDomain.value = domains.length ? domains[0].value : '';
     }
-    emailDomain.value = openSettings.value.domains?.[0]?.value || ""
-})
+}, { immediate: true });
 </script>
 
 <template>
@@ -117,7 +117,7 @@ onMounted(async () => {
                 <n-collapse>
                     <n-collapse-item :title='t("linkWithAddressCredential")'>
                         <n-card embedded>
-                            <b>{{ getUrlWithJwt() }}</b>
+                            <a :href="readUrl" target="_blank" rel="noopener noreferrer">{{ readUrl }}</a>
                         </n-card>
                     </n-collapse-item>
                 </n-collapse>
@@ -150,6 +150,7 @@ onMounted(async () => {
                 {{ t('creatNewEmail') }}
             </n-button>
         </n-card>
+        <BatchCreate :domain="emailDomain" />
     </div>
 </template>
 
@@ -157,8 +158,11 @@ onMounted(async () => {
 .center {
     display: flex;
     text-align: left;
-    place-items: center;
-    justify-content: center;
-    margin: 20px;
+    flex-direction: column;
+    gap: 16px;
+    max-width: 600px;
+    margin: 20px auto;
+    padding: 0 12px;
+    overflow-wrap: anywhere;
 }
 </style>

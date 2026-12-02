@@ -12,6 +12,12 @@ import wasm from "vite-plugin-wasm";
 export default defineConfig({
   build: {
     outDir: './dist',
+    rollupOptions: {
+      input: {
+        main: fileURLToPath(new URL('./index.html', import.meta.url)),
+        inbox: fileURLToPath(new URL('./inbox/index.html', import.meta.url)),
+      },
+    },
   },
   plugins: [
     vue(),

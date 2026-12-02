@@ -17,6 +17,7 @@ import db_api from './db_api'
 import ip_blacklist_settings from './ip_blacklist_settings'
 import ai_extract_settings from './ai_extract_settings'
 import { EmailRuleSettings } from '../models'
+import { issueInboxToken } from '../inbox_links'
 import e2e_test_api from './e2e_test_api'
 
 export const api = new Hono<HonoCustomType>()
@@ -118,7 +119,8 @@ api.post('/admin/new_address', async (c) => {
             sourceMeta: 'admin'
         });
 
-        return c.json(res);
+        c.header('Cache-Control', 'private, no-store');
+        return c.json({ ...res, read_token: await issueInboxToken(c.env.JWT_SECRET, res.address_id, res.address) });
     } catch (e) {
         return c.text(`${msgs.FailedCreateAddressMsg}: ${(e as Error).message}`, 400)
     }
