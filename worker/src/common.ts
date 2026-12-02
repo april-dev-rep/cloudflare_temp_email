@@ -275,23 +275,29 @@ const generatePasswordForAddress = async (
     return plainPassword;
 }
 
+/** 允许自动选号的调用方只在地址已占用时重试。 */
+export class AddressAlreadyExistsError extends Error {}
+
+/** 批量建号时，同一请求标记最多插入一条记录；检查和插入在同一条 D1 语句中执行。 */
 const insertAddressRecord = async (
     c: Context<HonoCustomType>,
     address: string,
     sourceMeta: string | undefined | null,
-    msgs: ReturnType<typeof i18n.getMessagesbyContext>
+    msgs: ReturnType<typeof i18n.getMessagesbyContext>,
+    oncePerSource: boolean
 ): Promise<void> => {
     try {
-        const result = await c.env.DB.prepare(
-            `INSERT INTO address(name, source_meta) VALUES(?, ?)`
-        ).bind(address, sourceMeta).run();
-        if (!result.success) {
+        const sql = oncePerSource
+            ? `INSERT INTO address(name, source_meta) SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM address WHERE source_meta = ?2)`
+            : `INSERT INTO address(name, source_meta) VALUES(?, ?)`;
+        const result = await c.env.DB.prepare(sql).bind(address, sourceMeta).run();
+        if (!result.success || (oncePerSource && result.meta.changes === 0)) {
             throw new Error(msgs.FailedCreateAddressMsg)
         }
     } catch (e) {
         const message = (e as Error).message;
         // Fallback: source_meta field may not exist, try without it
-        if (message && message.includes("source_meta")) {
+        if (!oncePerSource && message && message.includes("source_meta")) {
             const result = await c.env.DB.prepare(
                 `INSERT INTO address(name) VALUES(?)`
             ).bind(address).run();
@@ -316,6 +322,7 @@ export const newAddress = async (
         checkAllowDomains = true,
         enableCheckNameRegex = true,
         sourceMeta = null,
+        oncePerSource = false,
     }: {
         name: string, domain: string | undefined | null,
         enablePrefix: boolean,
@@ -325,6 +332,7 @@ export const newAddress = async (
         checkAllowDomains?: boolean,
         enableCheckNameRegex?: boolean,
         sourceMeta?: string | undefined | null,
+        oncePerSource?: boolean,
     }
 ): Promise<{ address: string, jwt: string, password?: string | null, address_id: number }> => {
     const msgs = i18n.getMessagesbyContext(c);
@@ -391,7 +399,7 @@ export const newAddress = async (
         const address = `${name}@${addressDomain}`;
 
         try {
-            await insertAddressRecord(c, address, sourceMeta, msgs);
+            await insertAddressRecord(c, address, sourceMeta, msgs, oncePerSource);
             await updateAddressUpdatedAt(c, address);
 
             const address_id = await c.env.DB.prepare(
@@ -422,7 +430,7 @@ export const newAddress = async (
                 if (enableRandomSubdomain && attempt < maxAttempts - 1) {
                     continue;
                 }
-                throw new Error(msgs.AddressAlreadyExistsMsg)
+                throw new AddressAlreadyExistsError(msgs.AddressAlreadyExistsMsg)
             }
             throw new Error(msgs.FailedCreateAddressMsg)
         }

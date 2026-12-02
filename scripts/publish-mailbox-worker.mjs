@@ -38,22 +38,32 @@ function newPassword() {
 async function verifyNewMailboxes(password) {
     const domain = 'laofoyepaid.com';
     const requestIds = [randomUUID(), randomUUID()];
-    const names = requestIds.map(id => id.replaceAll('-', '').slice(0, 24) + '@' + domain);
-    const options = { method: 'POST', redirect: 'error', headers: { 'x-admin-auth': password, 'Content-Type': 'application/json' }, body: JSON.stringify({ domain, requestIds }) };
+    const headers = { 'x-admin-auth': password };
+    const options = { method: 'POST', redirect: 'error', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ domain, requestIds }) };
     const checked = [];
     try {
         const result = await fetch(publicOrigin + '/admin/batch_addresses', options);
         if (!result.ok) throw new Error('线上批量建箱失败：HTTP ' + result.status);
         const { entries } = await result.json();
-        if (entries.length !== names.length) throw new Error('线上建箱数量与请求不符');
+        if (entries.length !== requestIds.length) throw new Error('线上建箱数量与请求不符');
         for (const [i, entry] of entries.entries()) {
-            if (entry.address !== names[i]) throw new Error('返回的邮箱与本次请求不符');
+            const query = new URLSearchParams({ query: entry.address, limit: '100', offset: '0' });
+            const list = await fetch(publicOrigin + '/admin/address?' + query, { headers, redirect: 'error' });
+            if (!list.ok) throw new Error('无法检查测试邮箱归属：HTTP ' + list.status);
+            const { results } = await list.json();
+            const owned = results.find(row => row.name === entry.address && row.source_meta === 'admin-batch:' + domain + ':' + requestIds[i]);
+            if (!owned) throw new Error('找不到本次请求创建的测试邮箱');
+            checked.push({ id: owned.id, token: entry.read_token });
+        }
+        for (const entry of entries) {
+            const [name, actualDomain] = entry.address.split('@');
+            if (!/^[a-z0-9]{6,9}$/.test(name) || !/[a-z]/.test(name) || !/\d/.test(name) || actualDomain !== domain) {
+                throw new Error('线上邮箱名必须为 6 至 9 位，且同时包含小写字母和数字');
+            }
             const read = await fetch(publicOrigin + '/open_api/shared_inbox', { headers: { Authorization: 'Bearer ' + entry.read_token }, redirect: 'error' });
             if (!read.ok) throw new Error('线上查件失败：HTTP ' + read.status);
             const inbox = await read.json();
-            const claims = JSON.parse(Buffer.from(entry.read_token.split('.')[1], 'base64url').toString());
-            if (inbox.address !== names[i] || claims.mailbox !== names[i] || !/^[1-9]\d*$/.test(claims.sub)) throw new Error('查件与本次测试邮箱不符');
-            checked.push({ id: claims.sub, token: entry.read_token });
+            if (inbox.address !== entry.address) throw new Error('查件与本次测试邮箱不符');
         }
         const retry = await fetch(publicOrigin + '/admin/batch_addresses', options);
         if (!retry.ok || JSON.stringify((await retry.json()).entries) !== JSON.stringify(entries)) throw new Error('线上重复请求未返回同一批邮箱');
@@ -65,7 +75,7 @@ async function verifyNewMailboxes(password) {
             if (expired.status !== 401) throw new Error('已删除测试邮箱的查件链接仍然有效');
         }
     }
-    console.log('已在线验证两个独立邮箱、重复生成、查件和删除后的链接失效，测试邮箱已清理');
+    console.log('已在线验证两个 6 至 9 位字母数字邮箱、重复生成、独立查件和删除后的链接失效，测试邮箱已清理');
 }
 
 const original = await activeVersion();
@@ -74,8 +84,9 @@ const current = await cloud('/versions/' + original);
 const { items } = await cloud('/versions?per_page=1');
 if (items[0].id !== original) throw new Error('存在更新的未部署版本，不能从它继承生产绑定');
 const { bindings, script_runtime: runtime, script } = current.resources;
+const adminBinding = bindings.find(b => b.name === 'ADMIN_PASSWORDS' && b.type === 'json');
 if (!bindings.some(b => b.name === 'DB' && b.type === 'd1') || !bindings.some(b => b.name === 'JWT_SECRET') ||
-    !bindings.some(b => b.name === 'ADMIN_PASSWORDS' && b.type === 'json')) throw new Error('生产邮箱绑定与发布清单不符');
+    !adminBinding) throw new Error('生产邮箱绑定与发布清单不符');
 
 const downloaded = await fetch(base + '/content/v2?version=' + original, { headers: auth, redirect: 'error' });
 if (!downloaded.ok) throw new Error('无法核对生产包：HTTP ' + downloaded.status);
@@ -93,17 +104,19 @@ const bundle = await readFile(new URL('../worker/dist/worker.js', import.meta.ur
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 console.log('原版本', original, '原包 SHA-256', sha(oldBytes), '新包 SHA-256', sha(bundle));
 console.log('绑定', bindings.map(b => b.name).join(', '), '源码', commit);
+const rotateAdmin = process.env.ROTATE_ADMIN === 'true';
+const passwords = rotateAdmin ? [newPassword()] : adminBinding.json;
+if (!Array.isArray(passwords) || typeof passwords[0] !== 'string' || !passwords[0]) throw new Error('未能读取用于线上验证的管理员密码');
 if (process.env.PUBLISH !== 'true') process.exit(0);
 
-const password = process.env.ROTATE_ADMIN === 'true' ? newPassword() : null;
 const metadata = {
     main_module: 'worker.js',
     compatibility_date: runtime.compatibility_date,
     compatibility_flags: runtime.compatibility_flags,
     limits: runtime.limits,
     placement: script.placement_mode === 'smart' ? { mode: 'smart' } : undefined,
-    bindings: bindings.map(({ name }) => name === 'ADMIN_PASSWORDS' && password
-        ? { name, type: 'json', json: [password] } : { name, type: 'inherit' }),
+    bindings: bindings.map(({ name }) => name === 'ADMIN_PASSWORDS' && rotateAdmin
+        ? { name, type: 'json', json: passwords } : { name, type: 'inherit' }),
     annotations: { 'workers/message': '邮箱查件页 ' + commit.slice(0, 12), 'workers/tag': commit.slice(0, 12) },
 };
 const form = new FormData();
@@ -117,19 +130,17 @@ await cloud('/deployments', {
 });
 console.log('已部署 Worker 版本', upload.id);
 
-// 验证真实入口已经运行新代码，且轮换后的密码可通过管理员认证。
+// 使用本次部署生效的密码验证线上管理入口和查件功能。
 for (let attempt = 0; attempt < 12; attempt++) {
     const reader = await fetch(publicOrigin + '/open_api/shared_inbox', { redirect: 'error' });
     if (reader.status === 401 && await activeVersion() === upload.id) {
-        if (password) {
-            const res = await fetch(publicOrigin + '/admin/address?limit=1&offset=0', {
-                headers: { 'x-admin-auth': password }, redirect: 'error'
-            });
-            await res.body?.cancel();
-            if (!res.ok) { await delay(3000); continue; }
-            await verifyNewMailboxes(password);
-        }
-        console.log('已验证查件鉴权与生产版本；管理员密码轮换：' + Boolean(password));
+        const res = await fetch(publicOrigin + '/admin/address?limit=1&offset=0', {
+            headers: { 'x-admin-auth': passwords[0] }, redirect: 'error'
+        });
+        await res.body?.cancel();
+        if (!res.ok) { await delay(3000); continue; }
+        await verifyNewMailboxes(passwords[0]);
+        console.log('已验证查件鉴权与生产版本；管理员密码轮换：' + rotateAdmin);
         process.exit(0);
     }
     await delay(3000);

@@ -1,11 +1,12 @@
 import { Context, Hono } from 'hono';
 import { Jwt } from 'hono/utils/jwt';
-import { newAddress } from './common';
+import { AddressAlreadyExistsError, newAddress } from './common';
 import { resolveRawEmailRow } from './gzip';
 import { RawMailRow } from './models';
 
 const encoder = new TextEncoder();
 const requestIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const mailboxAlphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
 type Mailbox = { id: number, name: string };
 
 /** 从部署密钥派生专用的查件签名密钥，确保查件凭证只能用于读邮件。 */
@@ -22,25 +23,38 @@ export async function issueInboxToken(secret: string, id: number, address: strin
     return Jwt.sign({ sub: String(id), mailbox: address }, await inboxKey(secret), 'HS256');
 }
 
-/** 使用管理员的原有建号流程。重复提交同一项时，凭原请求标记取回该地址。 */
+/** 随机选择 6 至 9 位长度，从小写字母和数字中取字符，直到两类字符都出现。 */
+function randomMailboxName(): string {
+    const length = 6 + crypto.getRandomValues(new Uint8Array(1))[0] % 4;
+    const values = new Uint32Array(length);
+    let name: string;
+    do {
+        crypto.getRandomValues(values);
+        name = Array.from(values, value => mailboxAlphabet[value % mailboxAlphabet.length]).join('');
+    } while (!/[a-z]/.test(name) || !/[0-9]/.test(name));
+    return name;
+}
+
+/** 按请求标记复用已建邮箱；只有新选号被占用时才重新选号。 */
 async function createBatchMailbox(c: Context<HonoCustomType>, domain: string, requestId: string): Promise<Mailbox> {
     const sourceMeta = 'admin-batch:' + domain + ':' + requestId;
-    const previous = await c.env.DB.prepare('SELECT id, name FROM address WHERE source_meta = ?')
-        .bind(sourceMeta).first<Mailbox>();
+    const byRequest = c.env.DB.prepare('SELECT id, name FROM address WHERE source_meta = ?').bind(sourceMeta);
+    const previous = await byRequest.first<Mailbox>();
     if (previous) return previous;
-    try {
-        const result = await newAddress(c, {
-            name: requestId.replaceAll('-', '').slice(0, 24), domain, enablePrefix: false,
-            checkLengthByConfig: false, checkAllowDomains: false, enableCheckNameRegex: false, sourceMeta
-        });
-        return { id: result.address_id, name: result.address };
-    } catch (error) {
-        // 并发重试可能恰好在首次插入后到达；只认同一域名、同一请求创建的记录。
-        const committed = await c.env.DB.prepare('SELECT id, name FROM address WHERE source_meta = ?')
-            .bind(sourceMeta).first<Mailbox>();
-        if (committed) return committed;
-        throw error;
+    for (let attempt = 0; attempt < 8; attempt++) {
+        try {
+            const result = await newAddress(c, {
+                name: randomMailboxName(), domain, enablePrefix: false, oncePerSource: true,
+                checkLengthByConfig: false, checkAllowDomains: false, enableCheckNameRegex: false, sourceMeta
+            });
+            return { id: result.address_id, name: result.address };
+        } catch (error) {
+            const committed = await byRequest.first<Mailbox>();
+            if (committed) return committed;
+            if (!(error instanceof AddressAlreadyExistsError)) throw error;
+        }
     }
+    throw new Error('随机邮箱名已被占用，请继续生成');
 }
 
 export const inboxApi = new Hono<HonoCustomType>();
