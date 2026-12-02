@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -32,6 +32,40 @@ function newPassword() {
     do { value = randomBytes(30).toString('base64url'); }
     while (!/[A-Z]/.test(value) || !/[a-z]/.test(value) || !/\d/.test(value) || !/[-_]/.test(value));
     return value;
+}
+
+/** 在生产域名创建本次专用的测试邮箱，检查重试和独立查件，最后仅删除已核实的测试地址。 */
+async function verifyNewMailboxes(password) {
+    const domain = 'laofoyepaid.com';
+    const requestIds = [randomUUID(), randomUUID()];
+    const names = requestIds.map(id => id.replaceAll('-', '').slice(0, 24) + '@' + domain);
+    const options = { method: 'POST', redirect: 'error', headers: { 'x-admin-auth': password, 'Content-Type': 'application/json' }, body: JSON.stringify({ domain, requestIds }) };
+    const checked = [];
+    try {
+        const result = await fetch(publicOrigin + '/admin/batch_addresses', options);
+        if (!result.ok) throw new Error('线上批量建箱失败：HTTP ' + result.status);
+        const { entries } = await result.json();
+        if (entries.length !== names.length) throw new Error('线上建箱数量与请求不符');
+        for (const [i, entry] of entries.entries()) {
+            if (entry.address !== names[i]) throw new Error('返回的邮箱与本次请求不符');
+            const read = await fetch(publicOrigin + '/open_api/shared_inbox', { headers: { Authorization: 'Bearer ' + entry.read_token }, redirect: 'error' });
+            if (!read.ok) throw new Error('线上查件失败：HTTP ' + read.status);
+            const inbox = await read.json();
+            const claims = JSON.parse(Buffer.from(entry.read_token.split('.')[1], 'base64url').toString());
+            if (inbox.address !== names[i] || claims.mailbox !== names[i] || !/^[1-9]\d*$/.test(claims.sub)) throw new Error('查件与本次测试邮箱不符');
+            checked.push({ id: claims.sub, token: entry.read_token });
+        }
+        const retry = await fetch(publicOrigin + '/admin/batch_addresses', options);
+        if (!retry.ok || JSON.stringify((await retry.json()).entries) !== JSON.stringify(entries)) throw new Error('线上重复请求未返回同一批邮箱');
+    } finally {
+        for (const { id, token } of checked) {
+            const removed = await fetch(publicOrigin + '/admin/delete_address/' + id, { method: 'DELETE', headers: { 'x-admin-auth': password }, redirect: 'error' });
+            if (!removed.ok) throw new Error('测试邮箱清理失败：HTTP ' + removed.status);
+            const expired = await fetch(publicOrigin + '/open_api/shared_inbox', { headers: { Authorization: 'Bearer ' + token }, redirect: 'error' });
+            if (expired.status !== 401) throw new Error('已删除测试邮箱的查件链接仍然有效');
+        }
+    }
+    console.log('已在线验证两个独立邮箱、重复生成、查件和删除后的链接失效，测试邮箱已清理');
 }
 
 const original = await activeVersion();
@@ -93,6 +127,7 @@ for (let attempt = 0; attempt < 12; attempt++) {
             });
             await res.body?.cancel();
             if (!res.ok) { await delay(3000); continue; }
+            await verifyNewMailboxes(password);
         }
         console.log('已验证查件鉴权与生产版本；管理员密码轮换：' + Boolean(password));
         process.exit(0);
